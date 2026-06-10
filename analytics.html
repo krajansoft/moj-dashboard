@@ -893,6 +893,25 @@
         font-weight: 600;
         white-space: nowrap;
       }
+      .roi-legend {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.9rem;
+        margin-top: 0.6rem;
+        font-size: 0.74rem;
+        color: var(--text-muted);
+      }
+      .roi-legend span {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.3rem;
+      }
+      .roi-dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        display: inline-block;
+      }
       @media (max-width: 640px) {
         .analytics-grid {
           grid-template-columns: 1fr;
@@ -1502,6 +1521,46 @@
         <div class="po-subtitle">Proporcja kosztu: znalezienie vs naprawa</div>
         <div id="bugcost-bars" class="bugcost-bars"></div>
       </div>
+
+      <div class="section-block">
+        <div class="section-title"><span>💰</span> Wartość i ROI</div>
+        <div class="po-subtitle">
+          Czy task był wart swojej ceny? ROI = (wartość × 20) / koszt PLN.
+          Oceny zbiera /po-uczenie po zamknięciu taska.
+        </div>
+        <div class="bugs-summary" id="roi-summary"></div>
+
+        <div class="po-subtitle">
+          Bubble: koszt × wartość (wielkość = liczba sesji, kolor = kategoria).
+          Idealne taski — lewy górny róg.
+        </div>
+        <div class="trend-wrap">
+          <canvas id="roi-bubble" data-h="280"></canvas>
+        </div>
+        <div class="roi-legend">
+          <span><i class="roi-dot" style="background:#60a5fa"></i>czas</span>
+          <span><i class="roi-dot" style="background:#10b981"></i>koszt</span>
+          <span><i class="roi-dot" style="background:#fbbf24"></i>jakość</span>
+          <span><i class="roi-dot" style="background:#a78bfa"></i>wiedza</span>
+        </div>
+
+        <div class="po-subtitle">ROI per typ pracy</div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Typ</th>
+                <th class="num-cell">Śr. koszt</th>
+                <th class="num-cell">Śr. wartość</th>
+                <th class="num-cell">Śr. ROI</th>
+                <th class="num-cell">Liczba</th>
+              </tr>
+            </thead>
+            <tbody id="roi-type-tbody"></tbody>
+          </table>
+        </div>
+        <div id="roi-insight"></div>
+      </div>
     </main>
 
     <footer id="footer" style="display: none">
@@ -1677,6 +1736,32 @@
         }
 
         return result;
+      }
+
+      // Parsuje komentarz oceny wartości (zapisywany przez /po-uczenie):
+      //   ⭐ Wartość: [N]/5 — [uzasadnienie]
+      //   Kategoria: [czas/koszt/jakość/wiedza]
+      //   Typ: [feature/bugfix/optimization/docs/infra/analytics]
+      // Zwraca { value:1-5|null, reason, category, type } lub null gdy to nie ten komentarz.
+      function parseValueComment(content) {
+        if (!content || !content.startsWith("⭐ Wartość")) return null;
+        const head = content.match(/⭐ Wartość:\s*([\d]+|[—-])\s*\/\s*5\s*[—-]?\s*(.*)/);
+        const value = head && /^\d+$/.test(head[1]) ? parseInt(head[1], 10) : null;
+        const reason = head ? head[2].trim() : "";
+        const catM = content.match(/Kategoria:\s*(.+)/);
+        const typM = content.match(/Typ:\s*(.+)/);
+        return {
+          value: value && value >= 1 && value <= 5 ? value : null,
+          reason,
+          category: catM ? catM[1].trim() : "",
+          type: typM ? typM[1].trim().toLowerCase() : "",
+        };
+      }
+
+      // ROI = (wartość × 20) / koszt_PLN. Null gdy brak oceny lub zerowy koszt.
+      function computeROI(value, costPLN) {
+        if (!value || value < 1 || !costPLN || costPLN <= 0) return null;
+        return (value * 20) / costPLN;
       }
 
       // Pricing — USD per million tokens
@@ -2009,6 +2094,12 @@
 
               const lastCmt = comments.at(-1);
 
+              // Ocena wartości (ROI) — komentarz ⭐ Wartość zapisywany przez /po-uczenie
+              const valueCmt = comments.find((c) =>
+                c.content?.startsWith("⭐ Wartość"),
+              );
+              const value = valueCmt ? parseValueComment(valueCmt.content) : null;
+
               const breakdown = sumBreakdowns(
                 costParsed.map((c) => c.breakdown),
               );
@@ -2034,6 +2125,7 @@
                 skillCounts,
                 agentCounts,
                 modelCounts,
+                value,
                 lastActivity: lastCmt?.posted_at ?? null,
               };
             } catch {
@@ -4799,6 +4891,7 @@
         renderHeatmap(items);
         renderPareto(closedBugs, costPLNById);
         renderBugCosts(closedBugs, openBugs, costUSDById, projectTotalUSD);
+        renderROI(items);
         if (!analyticsBound) {
           bindHistogramClick();
           window.addEventListener("resize", () => {
@@ -4808,8 +4901,223 @@
               lastClosedBugs || [],
               new Map((lastCostItems || []).map((i) => [i.task.id, i.totalCostPLN])),
             );
+            renderROI(lastCostItems || []);
           });
           analyticsBound = true;
+        }
+      }
+
+      // ===== Sekcja: Wartość i ROI (czy task był wart swojej ceny) =====
+      const VALUE_CAT_COLORS = {
+        czas: "#60a5fa",
+        koszt: "#10b981",
+        jakość: "#fbbf24",
+        wiedza: "#a78bfa",
+        "": "#7b80a0",
+      };
+
+      // Buduje wiersze ROI z itemów, które mają ocenę wartości i niezerowy koszt
+      function roiRows(items) {
+        const rows = [];
+        for (const i of items || []) {
+          const v = i.value && i.value.value;
+          const roi = computeROI(v, i.totalCostPLN);
+          if (roi == null) continue;
+          rows.push({
+            id: i.task.id,
+            name: i.task.content,
+            value: v,
+            costPLN: i.totalCostPLN,
+            sessions: i.totalSessions,
+            category: (i.value.category || "").toLowerCase(),
+            type: i.value.type || "—",
+            roi,
+          });
+        }
+        return rows;
+      }
+
+      function roiSummary(rows) {
+        if (!rows.length)
+          return { n: 0, best: null, worst: null, avgROI: 0, totalValuePts: 0, totalCostPLN: 0 };
+        let best = rows[0],
+          worst = rows[0];
+        for (const r of rows) {
+          if (r.roi > best.roi) best = r;
+          if (r.roi < worst.roi) worst = r;
+        }
+        return {
+          n: rows.length,
+          best,
+          worst,
+          avgROI: rows.reduce((s, r) => s + r.roi, 0) / rows.length,
+          totalValuePts: rows.reduce((s, r) => s + r.value * 20, 0),
+          totalCostPLN: rows.reduce((s, r) => s + r.costPLN, 0),
+        };
+      }
+
+      // Grupuje wg typu pracy → średnie koszt/wartość/ROI; sort malejąco wg ROI
+      function buildROIByType(rows) {
+        const by = {};
+        for (const r of rows) {
+          (by[r.type] = by[r.type] || []).push(r);
+        }
+        return Object.entries(by)
+          .map(([type, rs]) => ({
+            type,
+            count: rs.length,
+            avgCost: rs.reduce((s, r) => s + r.costPLN, 0) / rs.length,
+            avgValue: rs.reduce((s, r) => s + r.value, 0) / rs.length,
+            avgROI: rs.reduce((s, r) => s + r.roi, 0) / rs.length,
+          }))
+          .sort((a, b) => b.avgROI - a.avgROI);
+      }
+
+      function roiInsight(byType) {
+        const weak = byType.filter((t) => t.avgROI < 5).map((t) => t.type);
+        if (weak.length === 0)
+          return byType.length
+            ? `✅ Wszystkie typy pracy mają ROI ≥ 5 — zwroty są zdrowe.`
+            : "";
+        return `⚠️ Słaby zwrot (ROI < 5): ${weak.join(", ")} — rozważ czy ten typ pracy jest wart kosztu.`;
+      }
+
+      let roiBound = false;
+
+      function drawBubble(rows) {
+        const canvas = document.getElementById("roi-bubble");
+        const cssH = parseInt(canvas.dataset.h || "280", 10);
+        const cssW = canvas.parentElement.clientWidth || 600;
+        const ctx = setupCanvas(canvas, cssW, cssH, { skipStyle: true });
+        ctx.clearRect(0, 0, cssW, cssH);
+        const padL = 40,
+          padR = 16,
+          padT = 16,
+          padB = 38;
+        const plotW = cssW - padL - padR;
+        const plotH = cssH - padT - padB;
+        const maxCost = Math.max(...rows.map((r) => r.costPLN), 1);
+        const maxSess = Math.max(...rows.map((r) => r.sessions), 1);
+        const xOf = (c) => padL + (c / maxCost) * plotW;
+        const yOf = (v) => padT + plotH - ((v - 1) / 4) * plotH; // wartość 1..5
+        // siatka pozioma (wartości 1-5)
+        ctx.strokeStyle = "#2e3249";
+        ctx.font = '10px "Segoe UI", system-ui, sans-serif';
+        ctx.textBaseline = "middle";
+        for (let v = 1; v <= 5; v++) {
+          const y = yOf(v);
+          ctx.beginPath();
+          ctx.moveTo(padL, y);
+          ctx.lineTo(cssW - padR, y);
+          ctx.stroke();
+          ctx.fillStyle = "#7b80a0";
+          ctx.textAlign = "right";
+          ctx.fillText(`${v}`, padL - 5, y);
+        }
+        // etykiety osi X (koszt)
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        for (let i = 0; i <= 4; i++) {
+          const c = (maxCost * i) / 4;
+          ctx.fillStyle = "#7b80a0";
+          ctx.fillText(`${c.toFixed(1)}zł`, xOf(c), cssH - padB + 5);
+        }
+        // podpowiedź "ideał" (lewy górny)
+        ctx.fillStyle = "#10b98155";
+        ctx.textAlign = "left";
+        ctx.fillText("← tanie + wartościowe", padL + 2, padT + 2);
+        // bąble
+        for (const r of rows) {
+          const x = xOf(r.costPLN);
+          const y = yOf(r.value);
+          const radius = 5 + (Math.sqrt(r.sessions) / Math.sqrt(maxSess)) * 14;
+          ctx.beginPath();
+          ctx.arc(x, y, radius, 0, Math.PI * 2);
+          ctx.fillStyle = (VALUE_CAT_COLORS[r.category] || "#7b80a0") + "cc";
+          ctx.fill();
+          ctx.strokeStyle = "#0f1117";
+          ctx.stroke();
+        }
+      }
+
+      function renderROI(items) {
+        const summaryEl = document.getElementById("roi-summary");
+        const tbody = document.getElementById("roi-type-tbody");
+        const insightEl = document.getElementById("roi-insight");
+        const rows = roiRows(items);
+        summaryEl.replaceChildren();
+        tbody.replaceChildren();
+        insightEl.replaceChildren();
+        if (rows.length === 0) {
+          const canvas = document.getElementById("roi-bubble");
+          const ctx = setupCanvas(
+            canvas,
+            canvas.parentElement.clientWidth || 600,
+            parseInt(canvas.dataset.h || "280", 10),
+            { skipStyle: true },
+          );
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          ctx.fillStyle = "#7b80a0";
+          ctx.font = '14px "Segoe UI", system-ui, sans-serif';
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(
+            "Brak ocen wartości",
+            (canvas.parentElement.clientWidth || 600) / 2,
+            parseInt(canvas.dataset.h || "280", 10) / 2,
+          );
+          emptyState(
+            summaryEl,
+            "Brak ocen wartości — /po-uczenie zbiera je po zamknięciu taska. Oceń ukończone taski (1-5), by zobaczyć ROI.",
+          );
+          const tr = document.createElement("tr");
+          const td = document.createElement("td");
+          td.colSpan = 5;
+          td.className = "empty-state";
+          td.textContent = "Brak danych ROI per typ.";
+          tr.append(td);
+          tbody.append(tr);
+          return;
+        }
+        drawBubble(rows);
+        const s = roiSummary(rows);
+        const cards = [
+          ["Najlepsza inwestycja", s.best ? `ROI ${s.best.roi.toFixed(1)}` : "—", s.best ? s.best.name.slice(0, 26) : ""],
+          ["Najgorsza", s.worst ? `ROI ${s.worst.roi.toFixed(1)}` : "—", s.worst ? s.worst.name.slice(0, 26) : ""],
+          ["Średni ROI", s.avgROI.toFixed(1), `${s.n} ocenionych tasków`],
+          ["Łączna wartość", `${s.totalValuePts} pkt`, `koszt ${fmtPLN(s.totalCostPLN)}`],
+        ];
+        for (const [label, val, hint] of cards) {
+          const c = document.createElement("div");
+          c.className = "bug-stat";
+          const v = document.createElement("div");
+          v.className = "bug-stat-count";
+          v.textContent = val;
+          const l = document.createElement("div");
+          l.className = "bug-stat-label";
+          l.textContent = hint ? `${label} — ${hint}` : label;
+          c.append(v, l);
+          summaryEl.append(c);
+        }
+        // tabela per typ
+        const byType = buildROIByType(rows);
+        for (const t of byType) {
+          const tr = document.createElement("tr");
+          const name = document.createElement("td");
+          name.textContent = t.type;
+          tr.append(name);
+          tr.append(bugMutedCell(fmtPLN(t.avgCost), true));
+          tr.append(bugMutedCell(`${t.avgValue.toFixed(1)}/5`, true));
+          tr.append(bugMutedCell(t.avgROI.toFixed(1), true));
+          tr.append(bugMutedCell(String(t.count), true));
+          tbody.append(tr);
+        }
+        const ins = roiInsight(byType);
+        if (ins) {
+          const w = document.createElement("div");
+          w.className = "analytics-insight";
+          w.textContent = ins;
+          insightEl.append(w);
         }
       }
 
